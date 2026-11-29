@@ -200,6 +200,27 @@ class Sysfs(unittest.TestCase):
         self.assertEqual(m.restore(bat, up), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
 
+    def test_toggle_detected_without_upower(self):
+        # Switch toggled, then UPower not answering at login: the status
+        # file still shows the toggle, so the old value must not come back.
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 60, m.switch_stamp())
+        self.touch_switch(7000)
+        self.assertEqual(m.restore(bat, FakeUPower(supported=False)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+
+    def test_legacy_value_older_than_switch_toggle(self):
+        bat = fake_battery(self.root, limit=80)
+        path = m.config_path()
+        m.save(path, 60, None)  # saved before the GNOME switch existed
+        os.utime(path, ns=(6000, 6000))
+        self.touch_switch(7000)  # switch turned on afterwards
+        self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+        os.utime(path, ns=(8000, 8000))  # value saved after the toggle
+        self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
+
     def test_refuses_root(self):
         with mock.patch.object(m.os, "geteuid", return_value=0), \
                 redirect_stderr(io.StringIO()) as err:

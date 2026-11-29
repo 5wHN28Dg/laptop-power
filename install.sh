@@ -22,5 +22,5 @@ install -m 0644 "$here/systemd/ac-power-sync.service" \
     "$here/systemd/charge-limit-restore.service" "$units/"
 systemctl --user daemon-reload
 systemctl --user enable ac-power-sync.service charge-limit-restore.service
-systemctl --user restart ac-power-sync.service
+systemctl --user restart ac-power-sync.service charge-limit-restore.service
 echo "installed; charge-limit-restore runs at each login"

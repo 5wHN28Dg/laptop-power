@@ -1,11 +1,12 @@
 [Unit]
-Description=Re-apply the battery charge limit set with charge-limit
+Description=Re-apply the battery charge limit set with charge-limit (at login and after UPower restarts)
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Type=oneshot
-ExecStart=%h/.local/bin/charge-limit restore
+ExecStart=%h/.local/bin/charge-limit watch
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=graphical-session.target
