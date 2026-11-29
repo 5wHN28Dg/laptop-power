@@ -1,0 +1,324 @@
+#!/usr/bin/python3
+"""Match the built-in screen's refresh rate and the power profile to the charger.
+
+On battery: built-in screen at ~60 Hz, power profile "power-saver".
+On charger: built-in screen at ~120 Hz (highest available near it), "balanced".
+
+It acts at login and when the charger is plugged in or pulled out, so anything
+set by hand stays until the next plug/unplug. One exception: when GNOME rebuilds
+the display layout from its saved settings (monitor plugged in or out, lid
+opened or closed) it would bring back the saved refresh rate, so after such a
+hardware change the refresh rate is re-applied. Layout changes without a
+hardware change (GNOME Settings, gdctl) are the user's and are left alone. The refresh-rate change
+is applied as a temporary display config (GNOME's saved monitors.xml is not
+touched), and only the built-in screen's mode changes; other monitors keep
+their current layout.
+
+Usage:
+  ac-power-sync            run as a daemon (used by the systemd user service)
+  ac-power-sync --apply battery|ac   apply one state once and exit (for testing)
+"""
+
+import os
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+SETTINGS = {
+    # on_battery: (target refresh Hz, power profile)
+    True: (60.0, "power-saver"),
+    False: (120.0, "balanced"),
+}
+
+MUTTER = ("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+          "org.gnome.Mutter.DisplayConfig")
+UPOWER = ("org.freedesktop.UPower", "/org/freedesktop/UPower",
+          "org.freedesktop.UPower")
+PROFILES = [
+    ("org.freedesktop.UPower.PowerProfiles",
+     "/org/freedesktop/UPower/PowerProfiles",
+     "org.freedesktop.UPower.PowerProfiles"),
+    ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+     "net.hadess.PowerProfiles"),
+]
+
+STATE_TYPE = "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})"
+
+# Monitor-level options GetCurrentState reports that ApplyMonitorsConfig
+# accepts back; copied so a refresh change doesn't reset them.
+PASSTHROUGH_MONITOR_PROPS = {"color-mode": "u", "rgb-range": "u"}
+# Properties that GetCurrentState reports and ApplyMonitorsConfig accepts as
+# "underscanning".
+UNDERSCAN_PROP = "is-underscanning"
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def call(bus, dest, method, params=None, reply_type=None):
+    name, path, iface = dest
+    return bus.call_sync(name, path, iface, method, params,
+                         GLib.VariantType(reply_type) if reply_type else None,
+                         Gio.DBusCallFlags.NO_AUTO_START, -1, None)
+
+
+def get_prop(bus, dest, prop):
+    name, path, iface = dest
+    reply = bus.call_sync(name, path, "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", (iface, prop)),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE,
+                          -1, None)
+    return reply.unpack()[0]
+
+
+def pick_mode(modes, width, height, target):
+    """Mode id with the given resolution whose refresh is closest to target."""
+    same_res = [m for m in modes if m[1] == width and m[2] == height]
+    if not same_res:
+        return None
+    return min(same_res, key=lambda m: abs(m[3] - target))[0]
+
+
+def build_config(state, target_hz):
+    """Return (serial, logical_monitors, properties) for ApplyMonitorsConfig,
+    or None when nothing needs to change."""
+    serial, monitors, logical_monitors, props = state
+
+    builtin = {}  # connector -> new mode id
+    current_mode = {}  # connector -> current mode id
+    monitor_opts = {}  # connector -> options to pass back
+    for (connector, _v, _p, _s), modes, mprops in monitors:
+        cur = next((m for m in modes if m[6].get("is-current")), None)
+        if cur is None:
+            continue  # monitor is not active
+        current_mode[connector] = cur[0]
+        opts = {}
+        for key, sig in PASSTHROUGH_MONITOR_PROPS.items():
+            if key in mprops:
+                opts[key] = GLib.Variant(sig, mprops[key])
+        if mprops.get(UNDERSCAN_PROP):
+            opts["underscanning"] = GLib.Variant("b", True)
+        monitor_opts[connector] = opts
+        if mprops.get("is-builtin"):
+            new = pick_mode(modes, cur[1], cur[2], target_hz)
+            if new and new != cur[0]:
+                builtin[connector] = new
+
+    if not builtin:
+        return None
+
+    new_logical = []
+    for x, y, scale, transform, primary, mons, _lprops in logical_monitors:
+        entries = []
+        for connector, *_rest in mons:
+            mode = builtin.get(connector, current_mode.get(connector))
+            if mode is None:
+                return None  # inconsistent state; don't guess
+            entries.append((connector, mode, monitor_opts.get(connector, {})))
+        new_logical.append((x, y, scale, transform, primary, entries))
+
+    apply_props = {}
+    leased = [ids for ids, _m, mprops in monitors if mprops.get("is-for-lease")]
+    if leased:
+        apply_props["monitors-for-lease"] = GLib.Variant("a(ssss)", leased)
+    if props.get("supports-changing-layout-mode") and "layout-mode" in props:
+        apply_props["layout-mode"] = GLib.Variant("u", props["layout-mode"])
+    return serial, new_logical, apply_props
+
+
+def set_refresh(session_bus, target_hz):
+    state = call(session_bus, MUTTER, "GetCurrentState", None,
+                 STATE_TYPE).unpack()
+    cfg = build_config(state, target_hz)
+    if cfg is None:
+        log(f"refresh: already at ~{target_hz:g} Hz (or no built-in screen)")
+        return
+    serial, logical, props = cfg
+    # Method 1 = temporary: not written to monitors.xml, no confirm dialog.
+    call(session_bus, MUTTER, "ApplyMonitorsConfig",
+         GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical, props)))
+    log(f"refresh: set built-in screen to ~{target_hz:g} Hz")
+
+
+def set_profile(system_bus, profile):
+    last_err = None
+    for name, path, iface in PROFILES:
+        try:
+            system_bus.call_sync(
+                name, path, "org.freedesktop.DBus.Properties", "Set",
+                GLib.Variant("(ssv)", (iface, "ActiveProfile",
+                                       GLib.Variant("s", profile))),
+                None, Gio.DBusCallFlags.NONE, -1, None)
+            log(f"power profile: {profile}")
+            return
+        except GLib.Error as e:
+            last_err = e
+    raise last_err
+
+
+def apply(session_bus, system_bus, on_battery):
+    hz, profile = SETTINGS[on_battery]
+    log(f"{'on battery' if on_battery else 'on charger'}")
+    # Do both even if one fails; retry briefly since at login Mutter or
+    # power-profiles-daemon may not be ready yet.
+    ok = True
+    for step, fn, arg in (("power profile", set_profile, (system_bus, profile)),
+                          ("refresh", set_refresh, (session_bus, hz))):
+        for attempt in range(5):
+            try:
+                fn(*arg)
+                break
+            except GLib.Error as e:
+                if attempt == 4:
+                    log(f"{step}: failed: {e.message}")
+                    ok = False
+                else:
+                    time.sleep(2)
+    return ok
+
+
+def mutter_owner(session_bus):
+    try:
+        return session_bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner",
+            GLib.Variant("(s)", (MUTTER[0],)), GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+    except GLib.Error:
+        return None
+
+
+def read_state(path, shell_id):
+    """Saved on_battery value, only if saved under the same GNOME Shell."""
+    if shell_id is None:
+        return None
+    try:
+        with open(path) as f:
+            owner, value = f.read().split()
+    except (OSError, ValueError):
+        return None
+    if owner != shell_id:
+        return None
+    return {"1": True, "0": False}.get(value)
+
+
+def write_state(path, shell_id, on_battery):
+    if shell_id is None:
+        return
+    try:
+        with open(path, "w") as f:
+            f.write(f"{shell_id} {'1' if on_battery else '0'}\n")
+    except OSError as e:
+        log(f"state file: {e}")
+
+
+def connected_connectors(state):
+    return tuple(sorted(m[0][0] for m in state[1]))
+
+
+def hardware_signature(session_bus, system_bus):
+    """Connected monitors plus lid state; None if it can't be read."""
+    try:
+        state = call(session_bus, MUTTER, "GetCurrentState", None,
+                     STATE_TYPE).unpack()
+    except GLib.Error:
+        return None
+    try:
+        lid = bool(get_prop(system_bus, UPOWER, "LidIsClosed"))
+    except GLib.Error:
+        lid = None
+    return connected_connectors(state), lid
+
+
+def main():
+    session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--apply" \
+            and sys.argv[2] in ("battery", "ac"):
+        sys.exit(0 if apply(session_bus, system_bus,
+                            sys.argv[2] == "battery") else 1)
+    if len(sys.argv) != 1:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+
+    # Remember the last applied state across service restarts, so a
+    # crash-restart doesn't override manual changes. It is keyed to the
+    # running GNOME Shell (its D-Bus name owner), so a new login or a shell
+    # restart, which reloads the saved layout, applies again.
+    state_file = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                              "ac-power-sync.state")
+    shell_id = mutter_owner(session_bus)
+    last = {"on_battery": read_state(state_file, shell_id)}
+    timers = {"plug": 0, "layout": 0}
+    hw = {"sig": hardware_signature(session_bus, system_bus)}
+
+    def check():
+        timers["plug"] = 0
+        try:
+            on_battery = bool(get_prop(system_bus, UPOWER, "OnBattery"))
+        except GLib.Error as e:
+            log(f"upower: {e.message}")
+            return False
+        if on_battery != last["on_battery"]:
+            if apply(session_bus, system_bus, on_battery):
+                last["on_battery"] = on_battery
+                write_state(state_file, shell_id, on_battery)
+            hw["sig"] = hardware_signature(session_bus, system_bus)
+        return False
+
+    def schedule(name, ms, fn):
+        # Settle bursts (a flaky charger contact, repeated layout signals).
+        if timers[name]:
+            GLib.source_remove(timers[name])
+        timers[name] = GLib.timeout_add(ms, fn)
+
+    def after_layout_change():
+        timers["layout"] = 0
+        # Only a hardware change (monitor connected/disconnected, lid
+        # opened/closed) makes GNOME reload the saved layout. Other layout
+        # changes are the user's (Settings, gdctl) and are left alone.
+        sig = hardware_signature(session_bus, system_bus)
+        if sig is None or sig == hw["sig"]:
+            return False
+        hw["sig"] = sig
+        if last["on_battery"] is not None:
+            try:
+                set_refresh(session_bus, SETTINGS[last["on_battery"]][0])
+            except GLib.Error as e:
+                log(f"refresh after hardware change: {e.message}")
+        return False
+
+    def on_monitors_changed(*_args):
+        schedule("layout", 1500, after_layout_change)
+
+    def on_props_changed(_conn, _sender, _path, _iface, _signal, params):
+        iface, changed, _invalidated = params.unpack()
+        if iface != UPOWER[2]:
+            return
+        if "OnBattery" in changed:
+            schedule("plug", 1000, check)
+        if "LidIsClosed" in changed:
+            schedule("layout", 1500, after_layout_change)
+
+    system_bus.signal_subscribe(
+        UPOWER[0], "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        UPOWER[1], None, Gio.DBusSignalFlags.NONE, on_props_changed)
+    session_bus.signal_subscribe(
+        MUTTER[0], MUTTER[2], "MonitorsChanged", MUTTER[1], None,
+        Gio.DBusSignalFlags.NONE, on_monitors_changed)
+    # If UPower restarts, re-read the state once it is back.
+    Gio.bus_watch_name_on_connection(
+        system_bus, UPOWER[0], Gio.BusNameWatcherFlags.NONE,
+        lambda *_: schedule("plug", 1000, check), None)
+
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()
