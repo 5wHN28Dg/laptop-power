@@ -43,9 +43,9 @@ Flipping the switch in Settings sets 80% (or 100% when off). At each login,
 Restore never flips the switch itself. `charge-limit` refuses to run under
 sudo, since it saves your choice in your own config.
 
-If UPower restarts (for example after a package upgrade) with the switch on,
-it sets 80% until your next login; run `charge-limit restore` to get your
-value back sooner.
+If UPower restarts (for example after a package upgrade) it may put back its
+own 80%, depending on its version; `charge-limit` shows the current value, and
+`charge-limit restore` puts yours back.
 
 ## Bypass-style use
 

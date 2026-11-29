@@ -176,6 +176,30 @@ class Sysfs(unittest.TestCase):
             self.assertEqual(m.apply_limit(bat, up, 60), 1)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 100)
 
+    def test_failed_write_keeps_previous_choice_restorable(self):
+        bat = fake_battery(self.root, limit=60)
+        m.save(m.config_path(), 60, m.switch_stamp())
+        up = FakeUPower(enabled=True)
+
+        def flip(on):  # each real flip rewrites UPower's status file
+            up.calls.append(on)
+            up._enabled = on
+            self.touch_switch(5000 + len(up.calls))
+            return True
+        up.set_enabled = flip
+        with mock.patch.object(m, "find_battery", return_value=bat), \
+                mock.patch.object(m, "UPower", lambda b: up), \
+                mock.patch.object(m, "write_limit", side_effect=PermissionError), \
+                redirect_stderr(io.StringIO()), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(m.main(["off"]), 1)
+        self.assertEqual(out.getvalue(), "")  # no success message
+        self.assertEqual(up.calls, [False, True])
+        with open(os.path.join(bat, m.ATTR), "w") as f:
+            f.write("80\n")  # UPower's own value after switching back on
+        self.assertEqual(m.restore(bat, up), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
+
     def test_refuses_root(self):
         with mock.patch.object(m.os, "geteuid", return_value=0), \
                 redirect_stderr(io.StringIO()) as err:

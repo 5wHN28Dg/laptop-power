@@ -234,7 +234,7 @@ def show(battery, upower):
     cap = read_int(os.path.join(battery, "capacity"))
     status = read_text(os.path.join(battery, "status"))
     saved = load_saved(config_path())
-    print(f"limit:   {limit}%")
+    print(f"limit:   {'unknown' if limit is None else f'{limit}%'}")
     print(f"battery: {cap}% ({status})")
     if upower.supported():
         state = {True: "on", False: "off"}.get(upower.enabled(), "unknown")
@@ -285,10 +285,17 @@ def main(argv):
     except ValueError as e:
         log(str(e))
         return 2
+    previous = load_saved(config_path())
+    stamp_before = switch_stamp()
     rc = apply_limit(battery, upower, n)
     if rc == 0:
         save(config_path(), n, switch_stamp())
         print(f"charge limit: {n}%")
+    elif previous is not None and previous[1] == stamp_before \
+            and switch_stamp() != stamp_before:
+        # The switch was flipped and put back; that isn't a user choice, so
+        # keep the previous saved value valid for the next login.
+        save(config_path(), previous[0], switch_stamp())
     return rc
 
 
