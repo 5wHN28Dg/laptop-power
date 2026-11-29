@@ -271,7 +271,10 @@ def restore(battery, upower):
         return 0
     # Never flip the switch from here: the restore service runs outside the
     # login session, where polkit may refuse it.
-    return apply_limit(battery, upower, n, sync_switch=False)
+    rc = apply_limit(battery, upower, n, sync_switch=False)
+    if rc == 0:
+        log(f"restored charge limit {n}%")
+    return rc
 
 
 def watch(battery):
