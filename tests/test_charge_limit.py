@@ -65,6 +65,18 @@ class Sysfs(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.cfg})
         env.start()
         self.addCleanup(env.stop)
+        # Fake UPower switch file, so the stamp is under the test's control.
+        self.switch = os.path.join(self.cfg, "switch-status")
+        self.touch_switch(1000)
+        stamp = mock.patch.object(
+            m, "switch_stamp", lambda path=None: m.os.stat(self.switch).st_mtime_ns)
+        stamp.start()
+        self.addCleanup(stamp.stop)
+
+    def touch_switch(self, ns):
+        with open(self.switch, "w") as f:
+            f.write("1")
+        os.utime(self.switch, ns=(ns, ns))
 
     def test_find_battery_skips_non_batteries(self):
         os.makedirs(os.path.join(self.root, "AC0"))
@@ -111,21 +123,27 @@ class Sysfs(unittest.TestCase):
     def test_save_and_load(self):
         path = m.config_path()
         self.assertIsNone(m.load_saved(path))
-        m.save(path, 65)
-        self.assertEqual(m.load_saved(path), 65)
+        m.save(path, 65, 1234)
+        self.assertEqual(m.load_saved(path), (65, 1234))
+        m.save(path, 65, None)
+        self.assertEqual(m.load_saved(path), (65, None))
+        for bad in ("999\n", "abc\n", "60 xyz\n"):
+            with open(path, "w") as f:
+                f.write(bad)
+            self.assertIsNone(m.load_saved(path), bad)
         with open(path, "w") as f:
-            f.write("999\n")
-        self.assertIsNone(m.load_saved(path))
+            f.write("70\n")  # first version's format
+        self.assertEqual(m.load_saved(path), (70, None))
 
     def test_restore_applies_saved_value(self):
         bat = fake_battery(self.root, limit=80)
-        m.save(m.config_path(), 60)
+        m.save(m.config_path(), 60, m.switch_stamp())
         self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
 
     def test_restore_respects_gnome_switch_off(self):
         bat = fake_battery(self.root, limit=100)
-        m.save(m.config_path(), 60)
+        m.save(m.config_path(), 60, m.switch_stamp())
         up = FakeUPower(enabled=False)
         self.assertEqual(m.restore(bat, up), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 100)
@@ -135,15 +153,50 @@ class Sysfs(unittest.TestCase):
         # `charge-limit off` saved 100, then the switch was turned on in
         # Settings (limit 80): login must not turn it back off.
         bat = fake_battery(self.root, limit=80)
-        m.save(m.config_path(), 100)
+        m.save(m.config_path(), 100, m.switch_stamp())
         up = FakeUPower(enabled=True)
         self.assertEqual(m.restore(bat, up), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
         self.assertEqual(up.calls, [])
 
+    def test_restore_respects_switch_toggled_off_and_on(self):
+        # `charge-limit 60`, then switch off and on in Settings (limit 80):
+        # the switch is the latest choice, so login must keep 80.
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 60, m.switch_stamp())
+        self.touch_switch(2000)
+        self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+
+    def test_switch_flip_failure_writes_nothing(self):
+        bat = fake_battery(self.root, limit=100)
+        up = FakeUPower(enabled=False)
+        up.set_enabled = lambda on: False  # e.g. polkit refuses over SSH
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(m.apply_limit(bat, up, 60), 1)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 100)
+
+    def test_refuses_root(self):
+        with mock.patch.object(m.os, "geteuid", return_value=0), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(m.main(["60"]), 1)
+        self.assertIn("without sudo", err.getvalue())
+
+    def test_show_matches_restore(self):
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 60, m.switch_stamp())
+        self.touch_switch(3000)
+        with mock.patch.object(m, "find_battery", return_value=bat), \
+                mock.patch.object(m, "UPower",
+                                  lambda b: FakeUPower(enabled=True)), \
+                redirect_stdout(io.StringIO()) as out:
+            m.main([])
+        self.assertIn("toggled since", out.getvalue())
+        self.assertNotIn("next login", out.getvalue())
+
     def test_restore_never_flips_switch(self):
         bat = fake_battery(self.root, limit=80)
-        m.save(m.config_path(), 60)
+        m.save(m.config_path(), 60, m.switch_stamp())
         up = FakeUPower(enabled=True)
         m.restore(bat, up)
         self.assertEqual(up.calls, [])
@@ -175,7 +228,7 @@ class Sysfs(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             self.assertEqual(m.main(["hold"]), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 77)
-        self.assertEqual(m.load_saved(m.config_path()), 77)
+        self.assertEqual(m.load_saved(m.config_path()), (77, m.switch_stamp()))
 
     def test_main_bad_value_changes_nothing(self):
         bat = fake_battery(self.root, limit=80)

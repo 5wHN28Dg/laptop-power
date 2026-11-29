@@ -6,7 +6,7 @@ set -eu
 
 RULE=/etc/udev/rules.d/61-laptop-power-battery.rules
 HWDB=/etc/udev/hwdb.d/61-laptop-power-battery.hwdb
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "run with sudo" >&2
@@ -23,7 +23,7 @@ reload() {
 }
 
 if [ "${1-}" = "--uninstall" ]; then
-    rm -f "$RULE" "$HWDB"
+    rm -f "$RULE" "$RULE.tmp" "$HWDB"
     reload
     echo "removed $RULE and $HWDB (the limit file stays writable until reboot)"
     exit 0
@@ -41,6 +41,7 @@ case $group in
 esac
 
 install -d -m 0755 /etc/udev/rules.d /etc/udev/hwdb.d
+trap 'rm -f "$RULE.tmp"' EXIT
 sed "s/@GROUP@/$group/g" "$here/system/61-laptop-power-battery.rules.in" > "$RULE.tmp"
 chmod 0644 "$RULE.tmp"
 mv "$RULE.tmp" "$RULE"
