@@ -1,0 +1,5 @@
+# Lets UPower (and so GNOME Settings -> Power, "Preserve Battery Health")
+# manage batteries that only have an end threshold, such as ASUS laptops.
+# Installed by install-system.sh. Start threshold skipped, end threshold 80.
+battery:*:*:dmi:*
+ CHARGE_LIMIT=_,80

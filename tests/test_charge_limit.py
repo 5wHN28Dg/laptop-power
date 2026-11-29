@@ -1,0 +1,157 @@
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from _load import load
+
+m = load("charge-limit")
+
+
+class FakeUPower:
+    def __init__(self, supported=True, enabled=False):
+        self._supported, self._enabled = supported, enabled
+        self.calls = []
+
+    def supported(self):
+        return self._supported
+
+    def enabled(self):
+        return self._enabled if self._supported else None
+
+    def set_enabled(self, on):
+        self.calls.append(on)
+        self._enabled = on
+        return True
+
+
+def fake_battery(root, limit=100, capacity=90, name="BAT0"):
+    d = os.path.join(root, name)
+    os.makedirs(d)
+    for attr, value in (("type", "Battery"), (m.ATTR, limit),
+                        ("capacity", capacity), ("status", "Charging")):
+        with open(os.path.join(d, attr), "w") as f:
+            f.write(f"{value}\n")
+    return d
+
+
+class ParseLimit(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(m.parse_limit("80"), 80)
+        self.assertEqual(m.parse_limit("off"), 100)
+        self.assertEqual(m.parse_limit("100"), 100)
+        self.assertEqual(m.parse_limit("20"), 20)
+
+    def test_rejects(self):
+        for bad in ("19", "101", "-5", "eighty", "80.5", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                m.parse_limit(bad)
+
+    def test_hold_uses_current_level(self):
+        self.assertEqual(m.parse_limit("hold", 73), 73)
+        self.assertEqual(m.parse_limit("hold", 100), 100)
+        self.assertEqual(m.parse_limit("hold", 5), m.MIN_LIMIT)
+        with self.assertRaises(ValueError):
+            m.parse_limit("hold", None)
+
+
+class Sysfs(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.cfg = tempfile.mkdtemp()
+        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.cfg})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_find_battery_skips_non_batteries(self):
+        os.makedirs(os.path.join(self.root, "AC0"))
+        with open(os.path.join(self.root, "AC0", "type"), "w") as f:
+            f.write("Mains\n")
+        bat = fake_battery(self.root, name="BAT1")
+        self.assertEqual(m.find_battery(self.root), bat)
+
+    def test_find_battery_none(self):
+        self.assertIsNone(m.find_battery(self.root))
+
+    def test_apply_turns_switch_on_and_writes_value(self):
+        bat = fake_battery(self.root, limit=100)
+        up = FakeUPower(enabled=False)
+        self.assertEqual(m.apply_limit(bat, up, 60), 0)
+        self.assertEqual(up.calls, [True])
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
+
+    def test_apply_100_turns_switch_off(self):
+        bat = fake_battery(self.root, limit=80)
+        up = FakeUPower(enabled=True)
+        self.assertEqual(m.apply_limit(bat, up, 100), 0)
+        self.assertEqual(up.calls, [False])
+
+    def test_apply_without_upower_support(self):
+        bat = fake_battery(self.root, limit=100)
+        up = FakeUPower(supported=False)
+        self.assertEqual(m.apply_limit(bat, up, 70), 0)
+        self.assertEqual(up.calls, [])
+
+    def test_apply_permission_error(self):
+        bat = fake_battery(self.root)
+        with mock.patch.object(m, "write_limit", side_effect=PermissionError):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(m.apply_limit(bat, FakeUPower(), 60), 1)
+        self.assertIn("install-system.sh", err.getvalue())
+
+    def test_apply_reports_firmware_mismatch(self):
+        bat = fake_battery(self.root)
+        with mock.patch.object(m, "write_limit", return_value=80):
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(m.apply_limit(bat, FakeUPower(), 60), 1)
+
+    def test_save_and_load(self):
+        path = m.config_path()
+        self.assertIsNone(m.load_saved(path))
+        m.save(path, 65)
+        self.assertEqual(m.load_saved(path), 65)
+        with open(path, "w") as f:
+            f.write("999\n")
+        self.assertIsNone(m.load_saved(path))
+
+    def test_restore_applies_saved_value(self):
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 60)
+        self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 60)
+
+    def test_restore_respects_gnome_switch_off(self):
+        bat = fake_battery(self.root, limit=100)
+        m.save(m.config_path(), 60)
+        up = FakeUPower(enabled=False)
+        self.assertEqual(m.restore(bat, up), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 100)
+        self.assertEqual(up.calls, [])
+
+    def test_restore_nothing_saved(self):
+        bat = fake_battery(self.root, limit=80)
+        self.assertEqual(m.restore(bat, FakeUPower(enabled=True)), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+
+    def test_main_sets_and_saves(self):
+        bat = fake_battery(self.root, limit=100, capacity=77)
+        with mock.patch.object(m, "find_battery", return_value=bat), \
+                mock.patch.object(m, "UPower", lambda b: FakeUPower()), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(m.main(["hold"]), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 77)
+        self.assertEqual(m.load_saved(m.config_path()), 77)
+
+    def test_main_bad_value_changes_nothing(self):
+        bat = fake_battery(self.root, limit=80)
+        with mock.patch.object(m, "find_battery", return_value=bat), \
+                mock.patch.object(m, "UPower", lambda b: FakeUPower()), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(m.main(["5"]), 2)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+
+
+if __name__ == "__main__":
+    unittest.main()
