@@ -1,0 +1,19 @@
+# Installed by install-system.sh from laptop-power.
+ACTION=="remove", GOTO="laptop_power_end"
+SUBSYSTEM!="power_supply", GOTO="laptop_power_end"
+TEST!="charge_control_end_threshold", GOTO="laptop_power_end"
+
+# UPower's own rule only looks up the charge limit for batteries that also
+# have a start threshold; do the same lookup for end-only batteries.
+# (TEST, not ATTR=="": a missing attribute never matches ATTR.) ASUS only,
+# matching the hwdb entry; other end-only batteries would get UPower's default
+# start threshold, which they don't have.
+TEST!="charge_control_start_threshold", \
+  ATTR{[dmi/id]sys_vendor}=="ASUSTeK COMPUTER INC.", \
+  IMPORT{builtin}="hwdb 'battery:$kernel:$attr{model_name}:$attr{[dmi/id]modalias}'"
+
+# Let the user's group write the end threshold, for the charge-limit command.
+RUN+="/usr/bin/chgrp @GROUP@ /sys%p/charge_control_end_threshold", \
+  RUN+="/usr/bin/chmod 0664 /sys%p/charge_control_end_threshold"
+
+LABEL="laptop_power_end"

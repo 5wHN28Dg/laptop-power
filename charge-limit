@@ -1,0 +1,349 @@
+#!/usr/bin/python3
+"""Show or set the battery charge limit.
+
+Usage:
+  charge-limit            show the limit, battery level and charging state
+  charge-limit N          stop charging at N percent (20-100)
+  charge-limit off        charge to 100 percent
+  charge-limit hold       stop charging at the current level, so the laptop
+                          runs from the charger and the battery is left alone
+  charge-limit restore    re-apply the last value set here
+  charge-limit watch      restore now and whenever UPower restarts (UPower
+                          puts back its own 80% when it starts); used by
+                          charge-limit-restore.service
+
+The GNOME switch in Settings -> Power ("Preserve Battery Health") is kept in
+step: any limit below 100 turns it on, 100 turns it off. Toggling that switch
+itself sets 80 percent. Whichever you used last wins: if the switch has been
+toggled since the last "charge-limit N", "restore" leaves the limit alone.
+
+Writing the limit needs the udev rule from install-system.sh, which makes the
+kernel's limit file writable by your group.
+"""
+
+import glob
+import os
+import sys
+
+MIN_LIMIT = 20
+ATTR = "charge_control_end_threshold"
+# UPower rewrites this file whenever the GNOME switch is toggled; its mtime
+# tells us whether the switch changed after our last "charge-limit N".
+SWITCH_FILE = "/var/lib/upower/charging-threshold-status"
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# --- pure helpers -----------------------------------------------------------
+
+def parse_limit(arg, capacity=None):
+    """Turn a command-line argument into a limit, or raise ValueError."""
+    if arg == "off":
+        return 100
+    if arg == "hold":
+        if capacity is None:
+            raise ValueError("battery level unknown")
+        if capacity < MIN_LIMIT:
+            raise ValueError(f"battery is at {capacity}%; hold needs at "
+                             f"least {MIN_LIMIT}%")
+        return min(capacity, 100)
+    try:
+        n = int(arg)
+    except ValueError:
+        raise ValueError(f"not a number: {arg!r}") from None
+    if not MIN_LIMIT <= n <= 100:
+        raise ValueError(f"limit must be {MIN_LIMIT}-100, got {n}")
+    return n
+
+
+def find_battery(root="/sys/class/power_supply"):
+    """Directory of the first battery that has a charge limit file."""
+    for d in sorted(glob.glob(os.path.join(root, "*"))):
+        if os.path.exists(os.path.join(d, ATTR)) and \
+                read_text(os.path.join(d, "type")) == "Battery":
+            return d
+    return None
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path):
+    text = read_text(path)
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def write_limit(battery, n):
+    """Write the limit and return what the kernel reports back."""
+    with open(os.path.join(battery, ATTR), "w") as f:
+        f.write(f"{n}\n")
+    return read_int(os.path.join(battery, ATTR))
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "charge-limit", "limit")
+
+
+def mtime_ns(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def switch_stamp(path=SWITCH_FILE):
+    return mtime_ns(path)
+
+
+def load_saved(path):
+    """(limit, switch stamp or None), or None if nothing valid is saved."""
+    text = read_text(path)
+    if not text:
+        return None
+    parts = text.split()
+    try:
+        n = int(parts[0])
+        stamp = int(parts[1]) if len(parts) > 1 and parts[1] != "-" else None
+    except ValueError:
+        return None
+    if not MIN_LIMIT <= n <= 100:
+        return None
+    return n, stamp
+
+
+def save(path, n, stamp):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{n} {'-' if stamp is None else stamp}\n")
+    os.replace(tmp, path)
+
+
+# --- UPower (the GNOME switch) ----------------------------------------------
+
+class UPower:
+    """Thin wrapper; every method degrades to "unknown" if UPower is absent."""
+
+    def __init__(self, battery):
+        self.path = ("/org/freedesktop/UPower/devices/battery_"
+                     + os.path.basename(battery))
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+            self.Gio, self.GLib = Gio, GLib
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception as e:  # no gi, no system bus
+            log(f"UPower not reachable ({e}); GNOME switch not updated")
+            self.bus = None
+
+    def _get(self, prop):
+        if self.bus is None:
+            return None
+        try:
+            reply = self.bus.call_sync(
+                "org.freedesktop.UPower", self.path,
+                "org.freedesktop.DBus.Properties", "Get",
+                self.GLib.Variant("(ss)", ("org.freedesktop.UPower.Device",
+                                           prop)),
+                self.GLib.VariantType("(v)"),
+                self.Gio.DBusCallFlags.NONE, -1, None)
+            return reply.unpack()[0]
+        except self.GLib.Error:
+            return None
+
+    def supported(self):
+        return bool(self._get("ChargeThresholdSupported"))
+
+    def enabled(self):
+        value = self._get("ChargeThresholdEnabled")
+        return None if value is None else bool(value)
+
+    def set_enabled(self, on):
+        try:
+            self.bus.call_sync(
+                "org.freedesktop.UPower", self.path,
+                "org.freedesktop.UPower.Device", "EnableChargeThreshold",
+                self.GLib.Variant("(b)", (on,)), None,
+                self.Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
+                -1, None)
+            return True
+        except self.GLib.Error as e:
+            log(f"could not update the GNOME switch: {e.message}")
+            return False
+
+
+# --- commands ---------------------------------------------------------------
+
+def apply_limit(battery, upower, n, sync_switch=True):
+    """Set the limit to n, keeping the GNOME switch in step unless
+    sync_switch is False. Returns 0 on success."""
+    flipped_from = None
+    if sync_switch and upower.supported():
+        want_on = n < 100
+        was_on = upower.enabled()
+        if was_on is not None and was_on != want_on:
+            # UPower writes its own value (80 or 100); ours goes on top.
+            if not upower.set_enabled(want_on):
+                log("limit not changed, so it stays in step with the switch")
+                return 1
+            flipped_from = was_on
+    rc = _write(battery, n)
+    if rc != 0 and flipped_from is not None:
+        upower.set_enabled(flipped_from)  # put the switch back
+    return rc
+
+
+def _write(battery, n):
+    try:
+        got = write_limit(battery, n)
+    except PermissionError:
+        log(f"no permission to write {os.path.join(battery, ATTR)}; "
+            "run install-system.sh with sudo once")
+        return 1
+    except OSError as e:
+        log(f"the kernel rejected {n}: {e.strerror}")
+        return 1
+    if got != n:
+        log(f"asked for {n}%, but the limit is now {got}%")
+        return 1
+    return 0
+
+
+def restore_plan(saved, upower, current, stamp_now, saved_mtime=None):
+    """(limit to write or None, reason) for restoring a saved choice.
+
+    saved_mtime is the config file's mtime in ns, used when the saved value
+    has no switch stamp (saved before the GNOME switch existed)."""
+    if saved is None:
+        return None, "nothing saved"
+    n, stamp = saved
+    # Checked even when UPower isn't answering: the status file alone shows
+    # whether the switch was toggled after the value was saved.
+    if stamp_now is not None:
+        if stamp is not None and stamp != stamp_now:
+            return None, "the GNOME switch was toggled since"
+        if stamp is None and saved_mtime is not None \
+                and stamp_now > saved_mtime:
+            return None, "the GNOME switch was toggled since"
+    if upower.supported() and upower.enabled() != (n < 100):
+        return None, "the GNOME switch was changed since"
+    if current == n:
+        return None, "already set"
+    return n, "applied again at next login"
+
+
+def show(battery, upower):
+    limit = read_int(os.path.join(battery, ATTR))
+    cap = read_int(os.path.join(battery, "capacity"))
+    status = read_text(os.path.join(battery, "status"))
+    saved = load_saved(config_path())
+    print(f"limit:   {'unknown' if limit is None else f'{limit}%'}")
+    print(f"battery: {cap}% ({status})")
+    if upower.supported():
+        state = {True: "on", False: "off"}.get(upower.enabled(), "unknown")
+        print(f"GNOME switch: {state}")
+    else:
+        print("GNOME switch: not available (run install-system.sh)")
+    if saved is not None and saved[0] != limit:
+        _n, reason = restore_plan(saved, upower, limit, switch_stamp(),
+                                  mtime_ns(config_path()))
+        print(f"saved:   {saved[0]}% ({reason})")
+    return 0
+
+
+def restore(battery, upower):
+    n, _reason = restore_plan(load_saved(config_path()), upower,
+                              read_int(os.path.join(battery, ATTR)),
+                              switch_stamp(), mtime_ns(config_path()))
+    if n is None:
+        return 0
+    # Never flip the switch from here: the restore service runs outside the
+    # login session, where polkit may refuse it.
+    rc = apply_limit(battery, upower, n, sync_switch=False)
+    if rc == 0:
+        log(f"restored charge limit {n}%")
+    return rc
+
+
+def watch(battery):
+    """Restore whenever UPower appears on the bus: at login, and after each
+    UPower restart, which puts back UPower's own limit."""
+    from gi.repository import Gio, GLib
+
+    def on_appeared(*_args):
+        # Give UPower a moment to finish applying its own limit.
+        GLib.timeout_add_seconds(2, run_restore)
+
+    def run_restore():
+        restore(battery, UPower(battery))
+        return False
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as e:
+        log(f"system bus: {e.message}")
+        return 1
+    Gio.bus_watch_name_on_connection(
+        bus, "org.freedesktop.UPower", Gio.BusNameWatcherFlags.AUTO_START,
+        on_appeared, None)
+    GLib.MainLoop().run()
+    return 0
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() == 0:
+        log("run charge-limit without sudo; it saves your choice in your "
+            "own config")
+        return 1
+    battery = find_battery()
+    if battery is None:
+        log("no battery with a charge limit found")
+        return 1
+    upower = UPower(battery)
+
+    if len(argv) == 0:
+        return show(battery, upower)
+    if len(argv) != 1:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    if argv[0] == "restore":
+        return restore(battery, upower)
+    if argv[0] == "watch":
+        return watch(battery)
+
+    try:
+        n = parse_limit(argv[0], read_int(os.path.join(battery, "capacity")))
+    except ValueError as e:
+        log(str(e))
+        return 2
+    previous = load_saved(config_path())
+    stamp_before = switch_stamp()
+    rc = apply_limit(battery, upower, n)
+    if rc == 0:
+        save(config_path(), n, switch_stamp())
+        print(f"charge limit: {n}%")
+    elif previous is not None and previous[1] == stamp_before \
+            and switch_stamp() != stamp_before:
+        # The switch was flipped and put back; that isn't a user choice, so
+        # keep the previous saved value valid for the next login.
+        save(config_path(), previous[0], switch_stamp())
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
