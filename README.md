@@ -26,6 +26,9 @@ sh tests/check-installed.sh     # confirm the system part works
 - `/etc/udev/rules.d/61-laptop-power-battery.rules` does UPower's limit lookup
   for batteries without a start threshold, which UPower's own rule skips. It
   also makes `charge_control_end_threshold` writable by your group.
+  Anyone in that group (on Ubuntu, your own group, which only you are in)
+  can then change the charge limit, and nothing else.
+- The hwdb entry matches ASUS machines only.
 
 Remove them with `sudo ./install-system.sh --uninstall`.
 
@@ -34,7 +37,8 @@ Remove them with `sudo ./install-system.sh --uninstall`.
 Setting a limit below 100 turns the GNOME switch on; 100 turns it off.
 Flipping the switch in Settings sets 80% (or 100% when off). At each login,
 `charge-limit-restore.service` re-applies the last value set with
-`charge-limit`, unless the GNOME switch is off.
+`charge-limit`, unless the GNOME switch was flipped since; then the
+switch wins. Restore never flips the switch itself.
 
 ## Bypass-style use
 

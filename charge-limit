@@ -38,7 +38,10 @@ def parse_limit(arg, capacity=None):
     if arg == "hold":
         if capacity is None:
             raise ValueError("battery level unknown")
-        return min(max(capacity, MIN_LIMIT), 100)
+        if capacity < MIN_LIMIT:
+            raise ValueError(f"battery is at {capacity}%; hold needs at "
+                             f"least {MIN_LIMIT}%")
+        return min(capacity, 100)
     try:
         n = int(arg)
     except ValueError:
@@ -156,14 +159,24 @@ class UPower:
 
 # --- commands ---------------------------------------------------------------
 
-def apply_limit(battery, upower, n):
-    """Set the limit to n, keeping the GNOME switch in step. Returns 0 on
-    success."""
-    if upower.supported():
+def apply_limit(battery, upower, n, sync_switch=True):
+    """Set the limit to n, keeping the GNOME switch in step unless
+    sync_switch is False. Returns 0 on success."""
+    flipped_from = None
+    if sync_switch and upower.supported():
         want_on = n < 100
-        if upower.enabled() != want_on:
+        was_on = upower.enabled()
+        if was_on is not None and was_on != want_on:
             # UPower writes its own value (80 or 100); ours goes on top.
-            upower.set_enabled(want_on)
+            if upower.set_enabled(want_on):
+                flipped_from = was_on
+    rc = _write(battery, n)
+    if rc != 0 and flipped_from is not None:
+        upower.set_enabled(flipped_from)  # put the switch back
+    return rc
+
+
+def _write(battery, n):
     try:
         got = write_limit(battery, n)
     except PermissionError:
@@ -187,7 +200,8 @@ def show(battery, upower):
     print(f"limit:   {limit}%")
     print(f"battery: {cap}% ({status})")
     if upower.supported():
-        print(f"GNOME switch: {'on' if upower.enabled() else 'off'}")
+        state = {True: "on", False: "off"}.get(upower.enabled(), "unknown")
+        print(f"GNOME switch: {state}")
     else:
         print("GNOME switch: not available (run install-system.sh)")
     if saved is not None and saved != limit:
@@ -199,14 +213,21 @@ def restore(battery, upower):
     saved = load_saved(config_path())
     if saved is None:
         return 0
-    if upower.supported() and upower.enabled() is False and saved < 100:
-        return 0  # switched off in GNOME: the user's latest choice
+    if upower.supported() and upower.enabled() != (saved < 100):
+        # The GNOME switch was flipped since (or its state is unknown): that
+        # is the user's latest choice, so leave the limit alone.
+        return 0
     if read_int(os.path.join(battery, ATTR)) == saved:
         return 0
-    return apply_limit(battery, upower, saved)
+    # Never flip the switch from here: the restore service runs outside the
+    # login session, where polkit may refuse it.
+    return apply_limit(battery, upower, saved, sync_switch=False)
 
 
 def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
     battery = find_battery()
     if battery is None:
         log("no battery with a charge limit found")
@@ -215,9 +236,9 @@ def main(argv):
 
     if len(argv) == 0:
         return show(battery, upower)
-    if len(argv) != 1 or argv[0] in ("-h", "--help"):
-        print(__doc__.strip())
-        return 0 if argv and argv[0] in ("-h", "--help") else 2
+    if len(argv) != 1:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
     if argv[0] == "restore":
         return restore(battery, upower)
 

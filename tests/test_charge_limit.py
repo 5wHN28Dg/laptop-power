@@ -52,7 +52,8 @@ class ParseLimit(unittest.TestCase):
     def test_hold_uses_current_level(self):
         self.assertEqual(m.parse_limit("hold", 73), 73)
         self.assertEqual(m.parse_limit("hold", 100), 100)
-        self.assertEqual(m.parse_limit("hold", 5), m.MIN_LIMIT)
+        with self.assertRaises(ValueError):
+            m.parse_limit("hold", 5)  # would allow charging, not hold
         with self.assertRaises(ValueError):
             m.parse_limit("hold", None)
 
@@ -129,6 +130,38 @@ class Sysfs(unittest.TestCase):
         self.assertEqual(m.restore(bat, up), 0)
         self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 100)
         self.assertEqual(up.calls, [])
+
+    def test_restore_respects_gnome_switch_on_after_off(self):
+        # `charge-limit off` saved 100, then the switch was turned on in
+        # Settings (limit 80): login must not turn it back off.
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 100)
+        up = FakeUPower(enabled=True)
+        self.assertEqual(m.restore(bat, up), 0)
+        self.assertEqual(m.read_int(os.path.join(bat, m.ATTR)), 80)
+        self.assertEqual(up.calls, [])
+
+    def test_restore_never_flips_switch(self):
+        bat = fake_battery(self.root, limit=80)
+        m.save(m.config_path(), 60)
+        up = FakeUPower(enabled=True)
+        m.restore(bat, up)
+        self.assertEqual(up.calls, [])
+
+    def test_failed_write_puts_switch_back(self):
+        bat = fake_battery(self.root, limit=100)
+        up = FakeUPower(enabled=False)
+        with mock.patch.object(m, "write_limit", side_effect=PermissionError), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(m.apply_limit(bat, up, 60), 1)
+        self.assertEqual(up.calls, [True, False])
+        self.assertFalse(up.enabled())
+
+    def test_help_without_battery(self):
+        with mock.patch.object(m, "find_battery", return_value=None), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(m.main(["--help"]), 0)
+        self.assertIn("charge-limit", out.getvalue())
 
     def test_restore_nothing_saved(self):
         bat = fake_battery(self.root, limit=80)
