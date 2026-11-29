@@ -63,3 +63,7 @@ wears faster than one held around 80%, so let it drop to the limit once.
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
